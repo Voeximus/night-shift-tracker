@@ -25,10 +25,15 @@ import {
   Upload,
   Smartphone,
   X,
+  BookOpen,
+  Timer,
+  Coffee,
+  StickyNote,
+  Award,
 } from 'lucide-react';
 
 // ============================================================================
-// LOCAL STORAGE KEYS (100% ON-DEVICE, OFFLINE-FIRST)
+// LOCAL STORAGE KEYS (100% ON-DEVICE, BACKWARD-COMPATIBLE WITH V4)
 // ============================================================================
 const APP_ID = 'giovanni-nightshift-365';
 const STORAGE_DAYS_KEY = `giovanni_days_v4_${APP_ID}`;
@@ -68,12 +73,21 @@ interface DayRecord {
   waterDots: boolean[];
   checkedIds: Record<string, boolean>;
   liftChecks: Record<string, boolean>;
+  note: string;
+}
+
+interface FinishedBook {
+  title: string;
+  finishedOn: string;
 }
 
 interface UserPrefs {
   shiftStartHour: 19 | 20;
   activeTimerStartMs: number | null;
   activeTimerDateKey: string | null;
+  currentBook: string;
+  finishedBooks: FinishedBook[];
+  liftWeights: Record<string, string>;
 }
 
 interface ScheduleBlock {
@@ -103,6 +117,48 @@ interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
+
+// ============================================================================
+// HAPTIC & GENTLE AUDIO HELPERS
+// ============================================================================
+const hapticTap = (ms = 10) => {
+  try {
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      navigator.vibrate(ms);
+    }
+  } catch {
+    // Ignore on unsupported devices (e.g. iOS Safari)
+  }
+};
+
+const playRestCompleteChime = () => {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    [587.33, 880].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.14);
+      gain.gain.setValueAtTime(0.001, now + i * 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.14, now + i * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.14 + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.14);
+      osc.stop(now + i * 0.14 + 0.3);
+    });
+    window.setTimeout(() => ctx.close().catch(() => {}), 800);
+  } catch {
+    // Audio playback blocked or unavailable
+  }
+  hapticTap(60);
+};
 
 // ============================================================================
 // GIOVANNI'S REAL ROSTER & WORKOUT SPLIT
@@ -189,13 +245,11 @@ const shiftLocalDateKey = (dateKey: string, deltaDays: number): string => {
   return toLocalDateKey(dt);
 };
 
-// Default roster: Wed(3), Thu(4), Fri(5), Sat(6) = 'N'
 const getRosterDefaultIsWorkNight = (dateKey: string): boolean => {
   const dow = parseLocalDateKey(dateKey).getDay();
   return dow >= 3 && dow <= 6;
 };
 
-// Sun(0): rest | Mon(1): upperA | Tue(2): lowerA | Wed(3): run | Thu(4): upperB | Fri(5): lowerB | Sat(6): run
 const getDefaultWorkoutForDate = (dateKey: string): WorkoutId => {
   const dow = parseLocalDateKey(dateKey).getDay();
   const map: WorkoutId[] = [
@@ -289,6 +343,7 @@ const createDefaultDayRecord = (dateKey: string): DayRecord => ({
   waterDots: [false, false, false, false, false],
   checkedIds: {},
   liftChecks: {},
+  note: '',
 });
 
 const normalizeDayRecord = (
@@ -311,6 +366,21 @@ const normalizeDayRecord = (
       ? (raw.workoutOverride as WorkoutId)
       : null;
 
+  const blockReadingCredits: Record<string, number> = {};
+  Object.entries(raw.blockReadingCredits || {}).forEach(([k, v]) => {
+    const num = Number(v);
+    if (Number.isFinite(num) && num > 0) blockReadingCredits[k] = num;
+  });
+
+  // Never let manualReadingMins drift below -blockSum (prevents dead +15m taps)
+  const blockSum = Object.values(blockReadingCredits).reduce((a, b) => a + b, 0);
+  const rawManual =
+    typeof raw.manualReadingMins === 'number' &&
+    Number.isFinite(raw.manualReadingMins)
+      ? raw.manualReadingMins
+      : 0;
+  const safeManual = Math.max(-blockSum, rawManual);
+
   return {
     ...base,
     ...raw,
@@ -325,14 +395,34 @@ const normalizeDayRecord = (
       typeof raw.earlyArrivalMins === 'number'
         ? Math.max(300, Math.min(450, raw.earlyArrivalMins))
         : 360,
-    manualReadingMins:
-      typeof raw.manualReadingMins === 'number' ? raw.manualReadingMins : 0,
-    blockReadingCredits: { ...(raw.blockReadingCredits || {}) },
+    manualReadingMins: safeManual,
+    blockReadingCredits,
     waterDots,
     checkedIds: { ...(raw.checkedIds || {}) },
     liftChecks: { ...(raw.liftChecks || {}) },
+    note: typeof raw.note === 'string' ? raw.note : '',
   };
 };
+
+const normalizePrefs = (raw?: Partial<UserPrefs>): UserPrefs => ({
+  shiftStartHour: raw?.shiftStartHour === 20 ? 20 : 19,
+  activeTimerStartMs:
+    typeof raw?.activeTimerStartMs === 'number' ? raw.activeTimerStartMs : null,
+  activeTimerDateKey: raw?.activeTimerDateKey || null,
+  currentBook: typeof raw?.currentBook === 'string' ? raw.currentBook : '',
+  finishedBooks: Array.isArray(raw?.finishedBooks)
+    ? raw.finishedBooks.filter(
+        (b): b is FinishedBook =>
+          Boolean(b) &&
+          typeof b.title === 'string' &&
+          typeof b.finishedOn === 'string'
+      )
+    : [],
+  liftWeights:
+    raw?.liftWeights && typeof raw.liftWeights === 'object'
+      ? { ...raw.liftWeights }
+      : {},
+});
 
 const resolveIsWorkNight = (
   dateKey: string,
@@ -827,11 +917,18 @@ export default function App() {
     const d = new Date();
     return { year: d.getFullYear(), month: d.getMonth() };
   });
+  const [workoutPickerOpen, setWorkoutPickerOpen] = useState<boolean>(false);
   const [showLifts, setShowLifts] = useState<boolean>(false);
+  const [bookEditorOpen, setBookEditorOpen] = useState<boolean>(false);
+  const [bookDraft, setBookDraft] = useState<string>('');
   const [activeBlockVisible, setActiveBlockVisible] = useState<boolean>(true);
-  const [backupMessage, setBackupMessage] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // PWA Install Prompt state (hidden automatically once installed standalone)
+  // Gym Rest Countdown Timer (timestamp-backed so brief screen lock stays exact)
+  const [restEndMs, setRestEndMs] = useState<number | null>(null);
+  const restNotifiedRef = useRef<boolean>(false);
+
+  // PWA Install Prompt state
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
   const [isStandalone, setIsStandalone] = useState<boolean>(() => {
@@ -877,30 +974,25 @@ export default function App() {
     return { [initKey]: createDefaultDayRecord(initKey) };
   });
 
-  // User Preferences + Timestamp-backed Reading Timer
+  // User Preferences + Books + Lift Weights + Timestamp-backed Reading Timer
   const [prefs, setPrefs] = useState<UserPrefs>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_PREFS_KEY);
       if (raw) {
-        const p = JSON.parse(raw) as Partial<UserPrefs>;
-        return {
-          shiftStartHour: p.shiftStartHour === 20 ? 20 : 19,
-          activeTimerStartMs:
-            typeof p.activeTimerStartMs === 'number'
-              ? p.activeTimerStartMs
-              : null,
-          activeTimerDateKey: p.activeTimerDateKey || null,
-        };
+        return normalizePrefs(JSON.parse(raw) as Partial<UserPrefs>);
       }
     } catch {
       // Ignore
     }
-    return {
-      shiftStartHour: 19,
-      activeTimerStartMs: null,
-      activeTimerDateKey: null,
-    };
+    return normalizePrefs();
   });
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((curr) => (curr === msg ? null : curr));
+    }, 3000);
+  }, []);
 
   // Detect iOS Safari & Android beforeinstallprompt
   useEffect(() => {
@@ -942,6 +1034,34 @@ export default function App() {
     };
   }, []);
 
+  // Gym Rest Timer completion chime
+  const restRemainingSec = useMemo(() => {
+    if (!restEndMs) return 0;
+    return Math.max(0, Math.ceil((restEndMs - now.getTime()) / 1000));
+  }, [restEndMs, now]);
+
+  useEffect(() => {
+    if (restEndMs && restRemainingSec === 0 && !restNotifiedRef.current) {
+      restNotifiedRef.current = true;
+      playRestCompleteChime();
+      showToast('Rest complete — next set!');
+      setRestEndMs(null);
+    }
+  }, [restEndMs, restRemainingSec, showToast]);
+
+  const startRestTimer = (seconds: number) => {
+    hapticTap(12);
+    restNotifiedRef.current = false;
+    const nowMs = Date.now();
+    setNow(new Date(nowMs));
+    setRestEndMs(nowMs + seconds * 1000);
+  };
+
+  const cancelRestTimer = () => {
+    hapticTap(8);
+    setRestEndMs(null);
+  };
+
   // Seamless Midnight Rollover when Today was selected
   useEffect(() => {
     if (prevTodayKeyRef.current !== todayKey) {
@@ -973,7 +1093,7 @@ export default function App() {
   const updatePrefs = useCallback(
     (updater: UserPrefs | ((prev: UserPrefs) => UserPrefs)) => {
       setPrefs((prev) =>
-        typeof updater === 'function' ? updater(prev) : updater
+        normalizePrefs(typeof updater === 'function' ? updater(prev) : updater)
       );
     },
     []
@@ -999,18 +1119,12 @@ export default function App() {
   // ==========================================================================
   // BACKUP & RESTORE (EXPORT / IMPORT JSON)
   // ==========================================================================
-  const showToast = useCallback((msg: string) => {
-    setBackupMessage(msg);
-    window.setTimeout(() => {
-      setBackupMessage((curr) => (curr === msg ? null : curr));
-    }, 3200);
-  }, []);
-
   const handleExportBackup = useCallback(() => {
+    hapticTap(12);
     const payload = {
       app: APP_ID,
       exportedAt: new Date().toISOString(),
-      version: 4,
+      version: 5,
       prefs,
       daysMap,
     };
@@ -1054,15 +1168,9 @@ export default function App() {
           });
           setDaysMap(restoredDays);
           if (parsed.prefs) {
-            setPrefs({
-              shiftStartHour: parsed.prefs.shiftStartHour === 20 ? 20 : 19,
-              activeTimerStartMs:
-                typeof parsed.prefs.activeTimerStartMs === 'number'
-                  ? parsed.prefs.activeTimerStartMs
-                  : null,
-              activeTimerDateKey: parsed.prefs.activeTimerDateKey || null,
-            });
+            setPrefs(normalizePrefs(parsed.prefs));
           }
+          hapticTap(20);
           showToast(
             `Restored ${Object.keys(restoredDays).length} day(s) of logs.`
           );
@@ -1096,7 +1204,7 @@ export default function App() {
   };
 
   // ==========================================================================
-  // COMPUTED SCHEDULE & LIVE CLOCK POSITION
+  // COMPUTED SCHEDULE, LIVE CLOCK POSITION & NIGHT-SHIFT CONTEXT
   // ==========================================================================
   const day = useMemo(
     () => normalizeDayRecord(selectedDate, daysMap[selectedDate]),
@@ -1127,21 +1235,65 @@ export default function App() {
     );
     const safeIdx = idx === -1 ? list.length - 1 : idx;
     const active = list[safeIdx];
+    const tomorrowPlan = buildDayPlan(
+      shiftLocalDateKey(todayKey, 1),
+      daysMap,
+      prefs.shiftStartHour
+    );
     const next =
-      safeIdx + 1 < list.length
-        ? list[safeIdx + 1]
-        : buildDayPlan(
-            shiftLocalDateKey(todayKey, 1),
-            daysMap,
-            prefs.shiftStartHour
-          ).blocks[0];
+      safeIdx + 1 < list.length ? list[safeIdx + 1] : tomorrowPlan.blocks[0];
 
-    const durationSec = Math.max(60, (active.endMin - active.startMin) * 60);
+    // True full-shift countdown when working tonight past 6:45p / 7:45p
+    const isEveningShiftStart = active.id === 'tonightShift';
+    const fullShiftEndMin = isEveningShiftStart
+      ? 1440 + (tomorrowPlan.blocks[0]?.endMin || 495)
+      : active.endMin;
+
+    const durationSec = Math.max(60, (fullShiftEndMin - active.startMin) * 60);
     const elapsedSec = Math.max(0, nowSecondsOfDay - active.startMin * 60);
-    const remainingSec = Math.max(0, active.endMin * 60 - nowSecondsOfDay);
+    const remainingSec = Math.max(0, fullShiftEndMin * 60 - nowSecondsOfDay);
     const pct = Math.min(100, Math.max(0, (elapsedSec / durationSec) * 100));
 
-    return { active, next, remainingSec, pct };
+    // Live 2:00 AM Caffeine Cutoff indicator during active shift
+    let caffeineHint: { label: string; isPast: boolean } | null = null;
+    if (active.id === 'tonightShift') {
+      const secsTo2am = 26 * 3600 - nowSecondsOfDay;
+      const hrs = Math.floor(secsTo2am / 3600);
+      const mins = Math.floor((secsTo2am % 3600) / 60);
+      caffeineHint = {
+        label: `Caffeine cutoff in ${hrs}h ${mins}m`,
+        isPast: false,
+      };
+    } else if (active.id === 'overnightShift') {
+      if (nowSecondsOfDay < 2 * 3600) {
+        const secsTo2am = 2 * 3600 - nowSecondsOfDay;
+        const hrs = Math.floor(secsTo2am / 3600);
+        const mins = Math.floor((secsTo2am % 3600) / 60);
+        caffeineHint = {
+          label:
+            hrs > 0
+              ? `Caffeine cutoff in ${hrs}h ${mins}m`
+              : `Caffeine cutoff in ${mins}m`,
+          isPast: false,
+        };
+      } else {
+        caffeineHint = {
+          label: 'Past 2:00 AM — water only',
+          isPast: true,
+        };
+      }
+    }
+
+    return {
+      active,
+      next: isEveningShiftStart
+        ? tomorrowPlan.blocks.find((b) => b.id === 'postShiftReset') || next
+        : next,
+      remainingSec,
+      pct,
+      isEveningShiftStart,
+      caffeineHint,
+    };
   }, [
     todayPlan,
     nowMinutesFloat,
@@ -1182,9 +1334,10 @@ export default function App() {
   const waterOz = day.waterDots.filter(Boolean).length * 20;
 
   // ==========================================================================
-  // SCROLL TO "NOW" ON LOAD & TRACK VISIBILITY
+  // SMART SCROLL TO "NOW" (ONLY IF ACTIVE BLOCK IS BELOW VIEWPORT)
   // ==========================================================================
   const jumpToTodayNow = useCallback(() => {
+    hapticTap(8);
     setSelectedDate(todayKey);
     const dt = parseLocalDateKey(todayKey);
     setCalendarCursor({ year: dt.getFullYear(), month: dt.getMonth() });
@@ -1225,7 +1378,7 @@ export default function App() {
   }, [isViewingToday, activeNowInfo.active.id]);
 
   // ==========================================================================
-  // WEEK STRIP & FULL MONTH ROSTER + READING CALENDAR DATA
+  // WEEK STRIP, MONTH CALENDAR, 365-DAY YEARLY STATS & 12-WEEK HEATMAP
   // ==========================================================================
   const weekDays = useMemo(() => {
     const sel = parseLocalDateKey(selectedDate);
@@ -1288,6 +1441,7 @@ export default function App() {
       });
     }
 
+    // Current streak (>= 30m logged ending today or yesterday)
     let streak = 0;
     let cur = todayKey;
     if (getDayTotalReading(cur) >= 30) {
@@ -1303,16 +1457,48 @@ export default function App() {
       }
     }
 
+    // Year-to-date 365-day totals for the calendar's year
+    const yearPrefix = `${year}-`;
+    let yearReadMins = 0;
+    let yearDaysLogged = 0;
+    Object.keys(daysMap).forEach((k) => {
+      if (k.startsWith(yearPrefix)) {
+        const m = getDayTotalReading(k);
+        yearReadMins += m;
+        if (m >= 30) yearDaysLogged += 1;
+      }
+    });
+    const yearBooksFinished = prefs.finishedBooks.filter((b) =>
+      b.finishedOn.startsWith(yearPrefix)
+    ).length;
+
+    // 12-week (84-day) rolling heatmap ending on todayKey
+    const heatmapDays: Array<{ key: string; mins: number; level: number }> = [];
+    for (let offset = 83; offset >= 0; offset -= 1) {
+      const k = shiftLocalDateKey(todayKey, -offset);
+      const mins = getDayTotalReading(k);
+      let level = 0;
+      if (mins >= 95) level = 3;
+      else if (mins >= 45) level = 2;
+      else if (mins > 0) level = 1;
+      heatmapDays.push({ key: k, mins, level });
+    }
+
     return {
       cells,
       workNightsCount,
       monthHours: (monthReadMins / 60).toFixed(1),
       streak,
+      yearHours: (yearReadMins / 60).toFixed(1),
+      yearDaysLogged,
+      yearBooksFinished,
+      heatmapDays,
     };
   }, [
     calendarCursor,
     daysMap,
     prefs.shiftStartHour,
+    prefs.finishedBooks,
     getDayTotalReading,
     todayKey,
   ]);
@@ -1328,6 +1514,7 @@ export default function App() {
   // INTERACTION HANDLERS
   // ==========================================================================
   const handleToggleTimer = (forDateKey = selectedDate) => {
+    hapticTap(15);
     if (prefs.activeTimerStartMs) {
       const elapsedSec = Math.max(
         0,
@@ -1348,6 +1535,9 @@ export default function App() {
           }),
           logKey
         );
+        showToast(`Logged +${minsToLog}m reading.`);
+      } else {
+        showToast('Timer under 15s discarded.');
       }
     } else {
       updatePrefs((p) => ({
@@ -1358,16 +1548,28 @@ export default function App() {
     }
   };
 
+  const handleDiscardTimer = () => {
+    hapticTap(10);
+    updatePrefs((p) => ({
+      ...p,
+      activeTimerStartMs: null,
+      activeTimerDateKey: null,
+    }));
+    showToast('Reading timer discarded.');
+  };
+
   const adjustReading = (delta: number) => {
+    hapticTap(8);
     updateDay((prev) => {
       const blockCredits = Object.values(prev.blockReadingCredits || {}).reduce(
         (a, b) => a + (Number(b) || 0),
         0
       );
-      const nextTotal = Math.max(
+      const currentTotal = Math.max(
         0,
-        (prev.manualReadingMins || 0) + blockCredits + delta
+        (prev.manualReadingMins || 0) + blockCredits
       );
+      const nextTotal = Math.max(0, currentTotal + delta);
       return {
         ...prev,
         manualReadingMins: nextTotal - blockCredits,
@@ -1376,6 +1578,7 @@ export default function App() {
   };
 
   const toggleWaterDot = (idx: number) => {
+    hapticTap(10);
     updateDay((prev) => {
       const nextDots = [...prev.waterDots];
       nextDots[idx] = !nextDots[idx];
@@ -1384,6 +1587,7 @@ export default function App() {
   };
 
   const toggleBlockCheck = (block: ScheduleBlock) => {
+    hapticTap(12);
     updateDay((prev) => {
       const nextChecked = !prev.checkedIds[block.id];
       const checkedIds = { ...prev.checkedIds, [block.id]: nextChecked };
@@ -1402,16 +1606,25 @@ export default function App() {
         }
       }
 
+      // Reconcile manualReadingMins so unchecking a block never leaves negative debt
+      const newBlockSum = Object.values(blockReadingCredits).reduce(
+        (a, b) => a + (Number(b) || 0),
+        0
+      );
+      const safeManual = Math.max(-newBlockSum, prev.manualReadingMins || 0);
+
       return {
         ...prev,
         checkedIds,
         blockReadingCredits,
+        manualReadingMins: safeManual,
         waterDots,
       };
     });
   };
 
   const toggleLiftCheck = (workoutKey: LiftWorkoutId, idx: number) => {
+    hapticTap(10);
     const key = `${workoutKey}-${idx}`;
     updateDay((prev) => {
       const liftChecks = { ...prev.liftChecks, [key]: !prev.liftChecks[key] };
@@ -1430,7 +1643,19 @@ export default function App() {
     });
   };
 
+  const updateLiftWeight = (workoutKey: LiftWorkoutId, idx: number, value: string) => {
+    const key = `${workoutKey}-${idx}`;
+    updatePrefs((p) => ({
+      ...p,
+      liftWeights: {
+        ...p.liftWeights,
+        [key]: value,
+      },
+    }));
+  };
+
   const toggleShiftOverrideForSelected = () => {
+    hapticTap(10);
     const currentlyWork = selectedPlan.worksTonight;
     const rosterDefault = getRosterDefaultIsWorkNight(selectedDate);
     const desired = !currentlyWork;
@@ -1440,18 +1665,18 @@ export default function App() {
     }));
   };
 
-  const cycleWorkoutForSelected = () => {
-    const curId = selectedPlan.workoutId;
-    const idx = WORKOUT_OPTIONS.findIndex((o) => o.id === curId);
-    const nextOpt = WORKOUT_OPTIONS[(idx + 1) % WORKOUT_OPTIONS.length];
+  const selectWorkoutForSelected = (nextId: WorkoutId) => {
+    hapticTap(10);
     const defaultId = getDefaultWorkoutForDate(selectedDate);
     updateDay((prev) => ({
       ...prev,
-      workoutOverride: nextOpt.id === defaultId ? null : nextOpt.id,
+      workoutOverride: nextId === defaultId ? null : nextId,
     }));
+    setWorkoutPickerOpen(false);
   };
 
   const toggleHomeEarly = (targetKey = selectedDate) => {
+    hapticTap(12);
     updateDay((prev) => {
       const turningOn = !prev.homeEarly;
       let arrival = prev.earlyArrivalMins || 360;
@@ -1470,6 +1695,7 @@ export default function App() {
   };
 
   const stepEarlyArrival = (deltaMins: number) => {
+    hapticTap(8);
     updateDay((prev) => ({
       ...prev,
       earlyArrivalMins: Math.max(
@@ -1479,14 +1705,41 @@ export default function App() {
     }));
   };
 
+  const saveCurrentBook = () => {
+    const trimmed = bookDraft.trim();
+    updatePrefs((p) => ({ ...p, currentBook: trimmed }));
+    setBookEditorOpen(false);
+    if (trimmed) showToast('Updated current book.');
+  };
+
+  const markBookFinished = () => {
+    const title = (bookDraft.trim() || prefs.currentBook.trim());
+    if (!title) return;
+    hapticTap(20);
+    updatePrefs((p) => ({
+      ...p,
+      currentBook: '',
+      finishedBooks: [
+        { title, finishedOn: todayKey },
+        ...p.finishedBooks,
+      ],
+    }));
+    setBookDraft('');
+    setBookEditorOpen(false);
+    showToast(`Finished "${title}"!`);
+  };
+
   const selectDate = (dateKey: string) => {
+    hapticTap(6);
     setSelectedDate(dateKey);
     const dt = parseLocalDateKey(dateKey);
     setCalendarCursor({ year: dt.getFullYear(), month: dt.getMonth() });
     setCalendarOpen(false);
+    setWorkoutPickerOpen(false);
   };
 
   const stepWeek = (deltaWeeks: number) => {
+    hapticTap(6);
     const nextKey = shiftLocalDateKey(selectedDate, deltaWeeks * 7);
     setSelectedDate(nextKey);
     const dt = parseLocalDateKey(nextKey);
@@ -1504,6 +1757,12 @@ export default function App() {
 
   const showInstallBanner =
     !isStandalone && !installDismissed && (Boolean(deferredPrompt) || isIosBrowser);
+
+  const currentYearBooks = useMemo(() => {
+    const prefix = `${now.getFullYear()}-`;
+    return prefs.finishedBooks.filter((b) => b.finishedOn.startsWith(prefix))
+      .length;
+  }, [prefs.finishedBooks, now]);
 
   // ==========================================================================
   // RENDER — SINGLE CALM DARK SCREEN
@@ -1533,6 +1792,19 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5">
+              {/* Persistent live read-timer pill when viewing another day */}
+              {prefs.activeTimerStartMs && !isViewingToday && (
+                <button
+                  type="button"
+                  onClick={() => handleToggleTimer(prefs.activeTimerDateKey || todayKey)}
+                  className="px-2 py-1 rounded-full bg-rose-500/20 border border-rose-500/40 text-rose-200 text-[11px] font-semibold tabular-nums flex items-center gap-1 active:scale-95 transition"
+                  title="Tap to stop and log reading timer"
+                >
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  <span>{formatStopwatch(timerElapsedSec)}</span>
+                </button>
+              )}
+
               {!isViewingToday && (
                 <button
                   type="button"
@@ -1542,6 +1814,7 @@ export default function App() {
                   Today
                 </button>
               )}
+
               <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-xs font-semibold tabular-nums text-slate-200">
                 <span className="relative flex h-2 w-2">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
@@ -1557,6 +1830,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                hapticTap(8);
                 if (!calendarOpen) {
                   const dt = parseLocalDateKey(selectedDate);
                   setCalendarCursor({
@@ -1664,9 +1938,9 @@ export default function App() {
             </button>
           </div>
 
-          {/* Expandable Full Month Roster, Stats & Device Backup Drawer */}
+          {/* Expandable Full Month Roster, 365-Day Heatmap & Device Backup Drawer */}
           {calendarOpen && (
-            <div className="mt-3 pt-3 border-t border-slate-800/80">
+            <div className="mt-3 pt-3 border-t border-slate-800/80 max-h-[72vh] overflow-y-auto">
               <div className="flex items-center justify-between mb-2 px-1">
                 <button
                   type="button"
@@ -1713,7 +1987,7 @@ export default function App() {
 
               <div className="grid grid-cols-7 gap-1">
                 {monthDrawerData.cells.map((cell, idx) => {
-                  if (!cell) return <div key={`pad-${idx}`} className="h-12" />;
+                  if (!cell) return <div key={`pad-${idx}`} className="h-11" />;
                   const isToday = cell.key === todayKey;
                   const isSelected = cell.key === selectedDate;
 
@@ -1722,7 +1996,7 @@ export default function App() {
                       key={cell.key}
                       type="button"
                       onClick={() => selectDate(cell.key)}
-                      className={`h-12 rounded-xl border flex flex-col items-center justify-center transition active:scale-95 ${
+                      className={`h-11 rounded-xl border flex flex-col items-center justify-center transition active:scale-95 ${
                         isSelected
                           ? 'bg-slate-100 border-slate-100 text-slate-950 font-bold'
                           : isToday
@@ -1762,7 +2036,7 @@ export default function App() {
                 })}
               </div>
 
-              {/* Compact Monthly Roster & Reading Stats */}
+              {/* Monthly Stats */}
               <div className="mt-3 grid grid-cols-3 gap-2 bg-slate-900/90 border border-slate-800 rounded-xl p-2 text-center">
                 <div>
                   <div className="text-[10px] text-slate-400">Work Nights</div>
@@ -1785,8 +2059,45 @@ export default function App() {
                 </div>
               </div>
 
+              {/* 365-Day Yearly Summary & 12-Week Reading Heatmap */}
+              <div className="mt-2.5 bg-slate-900/70 border border-slate-800 rounded-xl p-2.5">
+                <div className="flex items-center justify-between text-[11px] mb-2">
+                  <span className="font-semibold text-slate-300">
+                    {calendarCursor.year} Reading · {monthDrawerData.yearHours}h
+                  </span>
+                  <span className="text-slate-400 tabular-nums">
+                    {monthDrawerData.yearDaysLogged}d active ·{' '}
+                    {monthDrawerData.yearBooksFinished} book
+                    {monthDrawerData.yearBooksFinished === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div
+                  className="grid gap-1"
+                  style={{ gridTemplateColumns: 'repeat(14, minmax(0, 1fr))' }}
+                  title="Last 84 days of reading consistency"
+                >
+                  {monthDrawerData.heatmapDays.map((hd) => (
+                    <button
+                      key={hd.key}
+                      type="button"
+                      onClick={() => selectDate(hd.key)}
+                      title={`${hd.key}: ${hd.mins}m`}
+                      className={`h-2.5 rounded-[3px] transition ${
+                        hd.level === 3
+                          ? 'bg-emerald-400'
+                          : hd.level === 2
+                            ? 'bg-amber-400'
+                            : hd.level === 1
+                              ? 'bg-amber-500/40'
+                              : 'bg-slate-800/90'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+
               {/* On-Device Backup & Restore Row */}
-              <div className="mt-2.5 flex items-center justify-between gap-2">
+              <div className="mt-2.5 flex items-center justify-between gap-2 pb-1">
                 <button
                   type="button"
                   onClick={handleExportBackup}
@@ -1811,12 +2122,6 @@ export default function App() {
                   className="hidden"
                 />
               </div>
-
-              {backupMessage && (
-                <div className="mt-2 text-center text-[11px] font-medium text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg py-1.5 px-2">
-                  {backupMessage}
-                </div>
-              )}
             </div>
           )}
         </header>
@@ -1824,7 +2129,7 @@ export default function App() {
         {/* ================================================================== */}
         {/* MAIN SINGLE-SCREEN CONTENT                                         */}
         {/* ================================================================== */}
-        <main className="px-4 pt-3.5 flex flex-col gap-3.5">
+        <main className="px-4 pt-3.5 flex flex-col gap-3">
           {/* Dismissible Mobile Browser Install Tip (vanishes when installed) */}
           {showInstallBanner && (
             <section className="rounded-2xl bg-slate-900/90 border border-sky-500/30 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
@@ -1832,11 +2137,15 @@ export default function App() {
                 <Smartphone className="w-4 h-4 text-sky-400 shrink-0" />
                 <p className="text-xs text-slate-300 leading-snug">
                   {deferredPrompt ? (
-                    <span>Install Night Shift 365 to your home screen for offline use.</span>
+                    <span>
+                      Install Night Shift 365 to your home screen for offline use.
+                    </span>
                   ) : (
                     <span>
                       Tap <span className="font-semibold text-slate-100">Share</span> →{' '}
-                      <span className="font-semibold text-slate-100">Add to Home Screen</span>{' '}
+                      <span className="font-semibold text-slate-100">
+                        Add to Home Screen
+                      </span>{' '}
                       for full-screen offline mode.
                     </span>
                   )}
@@ -1869,28 +2178,29 @@ export default function App() {
           {/* ================================================================ */}
           {isViewingToday && (
             <section className="rounded-2xl bg-slate-900/95 border border-amber-500/30 p-3.5 shadow-lg shadow-black/25">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-bold tracking-wider text-amber-300 uppercase">
-                      NOW
-                    </span>
-                    <span className="text-[11px] text-slate-400 tabular-nums">
-                      {formatMinToRange(
-                        activeNowInfo.active.startMin,
-                        activeNowInfo.active.endMin
-                      )}
-                    </span>
-                  </div>
-                  <h2 className="text-sm font-bold text-slate-100 mt-1 truncate">
-                    {activeNowInfo.active.title}
-                  </h2>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-bold tracking-wider text-amber-300 uppercase shrink-0">
+                    NOW
+                  </span>
+                  <span className="text-[11px] text-slate-400 tabular-nums truncate">
+                    {activeNowInfo.isEveningShiftStart
+                      ? `${formatMinToShort(activeNowInfo.active.startMin)} – 8:15a`
+                      : formatMinToRange(
+                          activeNowInfo.active.startMin,
+                          activeNowInfo.active.endMin
+                        )}
+                  </span>
                 </div>
 
                 <span className="text-xs font-semibold tabular-nums text-amber-300 shrink-0 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1 rounded-xl">
                   {formatCountdown(activeNowInfo.remainingSec)}
                 </span>
               </div>
+
+              <h2 className="text-sm font-bold text-slate-100 mt-1.5 leading-snug">
+                {activeNowInfo.active.title}
+              </h2>
 
               <div className="mt-2.5 h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
                 <div
@@ -1899,8 +2209,22 @@ export default function App() {
                 />
               </div>
 
+              {/* Live 2:00 AM Caffeine Cutoff Guardrail during active shift */}
+              {activeNowInfo.caffeineHint && (
+                <div
+                  className={`mt-2 px-2.5 py-1 rounded-xl border text-[11px] font-medium flex items-center gap-1.5 ${
+                    activeNowInfo.caffeineHint.isPast
+                      ? 'bg-sky-500/10 border-sky-500/25 text-sky-300'
+                      : 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                  }`}
+                >
+                  <Coffee className="w-3.5 h-3.5 shrink-0" />
+                  <span>{activeNowInfo.caffeineHint.label}</span>
+                </div>
+              )}
+
               <div className="mt-2.5 flex items-center justify-between gap-2 flex-wrap">
-                <p className="text-xs text-slate-400 truncate flex-1 min-w-[140px]">
+                <p className="text-xs text-slate-400 truncate flex-1 min-w-[120px]">
                   <span className="text-slate-500">Next:</span>{' '}
                   <span className="text-slate-300 font-medium">
                     {activeNowInfo.next.title}
@@ -1952,6 +2276,18 @@ export default function App() {
                       </>
                     )}
                   </button>
+
+                  {prefs.activeTimerStartMs && (
+                    <button
+                      type="button"
+                      onClick={handleDiscardTimer}
+                      className="p-1.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-400 hover:text-rose-300 active:scale-95 transition"
+                      title="Discard running timer without logging"
+                      aria-label="Discard reading timer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             </section>
@@ -2074,56 +2410,168 @@ export default function App() {
           </section>
 
           {/* ================================================================ */}
-          {/* 4. COMPACT SINGLE-ROW DAY CONTROLS STRIP                         */}
+          {/* 3B. SLIM CURRENTLY READING BAR                                   */}
           {/* ================================================================ */}
-          <section className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={toggleShiftOverrideForSelected}
-              className={`py-2 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-95 transition ${
-                selectedPlan.worksTonight
-                  ? 'bg-sky-500/15 border-sky-400/35 text-sky-200'
-                  : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
-              }`}
-              title="Tap to override tonight's shift (PTO / swap)"
-            >
-              {selectedPlan.worksTonight ? (
-                <>
-                  <Moon className="w-3.5 h-3.5 text-sky-300 shrink-0" />
-                  <span className="truncate">Work (N)</span>
-                </>
-              ) : (
-                <>
-                  <Sun className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                  <span className="truncate">Night Off</span>
-                </>
-              )}
-            </button>
+          <section className="rounded-2xl bg-slate-900/75 border border-slate-800/80 px-3.5 py-2">
+            {!bookEditorOpen ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setBookDraft(prefs.currentBook);
+                  setBookEditorOpen(true);
+                }}
+                className="w-full flex items-center justify-between gap-2 text-left"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <BookOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span
+                    className={`text-xs truncate ${
+                      prefs.currentBook
+                        ? 'font-semibold text-slate-200'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {prefs.currentBook || 'Set current book…'}
+                  </span>
+                </div>
+                <span className="text-[10px] font-semibold text-slate-400 bg-slate-950 border border-slate-800 px-2 py-0.5 rounded-lg shrink-0 flex items-center gap-1">
+                  <Award className="w-3 h-3 text-amber-400" />
+                  <span>{currentYearBooks} read</span>
+                </span>
+              </button>
+            ) : (
+              <div className="flex flex-col gap-2 py-0.5">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={bookDraft}
+                    onChange={(e) => setBookDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') saveCurrentBook();
+                    }}
+                    placeholder="What are you reading right now?"
+                    autoFocus
+                    className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={saveCurrentBook}
+                    className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-200 text-xs font-semibold active:scale-95"
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBookEditorOpen(false)}
+                    className="p-1.5 rounded-xl text-slate-400 hover:text-slate-200"
+                    aria-label="Cancel book edit"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {(bookDraft.trim() || prefs.currentBook.trim()) && (
+                  <button
+                    type="button"
+                    onClick={markBookFinished}
+                    className="w-full py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-95 transition"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Mark Book Finished (+1 for {now.getFullYear()})</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
 
-            <button
-              type="button"
-              onClick={cycleWorkoutForSelected}
-              className="py-2 px-2.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1 active:scale-95 transition"
-              title="Tap to switch today's workout mode"
-            >
-              <span className="truncate">{currentWorkoutOption.label}</span>
-            </button>
+          {/* ================================================================ */}
+          {/* 4. COMPACT DAY CONTROLS STRIP + 1-TAP WORKOUT PICKER             */}
+          {/* ================================================================ */}
+          <section className="flex flex-col gap-2">
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={toggleShiftOverrideForSelected}
+                className={`py-2 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-95 transition ${
+                  selectedPlan.worksTonight
+                    ? 'bg-sky-500/15 border-sky-400/35 text-sky-200'
+                    : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                }`}
+                title="Tap to override tonight's shift (PTO / swap)"
+              >
+                {selectedPlan.worksTonight ? (
+                  <>
+                    <Moon className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                    <span className="truncate">Work (N)</span>
+                  </>
+                ) : (
+                  <>
+                    <Sun className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                    <span className="truncate">Night Off</span>
+                  </>
+                )}
+              </button>
 
-            <button
-              type="button"
-              onClick={() =>
-                updatePrefs((p) => ({
-                  ...p,
-                  shiftStartHour: p.shiftStartHour === 19 ? 20 : 19,
-                }))
-              }
-              className="py-2 px-2.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs font-semibold text-slate-300 flex items-center justify-center gap-1 active:scale-95 transition"
-              title="Toggle 7:00 PM (leave 6:45p) vs 8:00 PM (20:00 roster)"
-            >
-              <span>
-                {prefs.shiftStartHour === 19 ? '7p Start' : '8p Start'}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  hapticTap(8);
+                  setWorkoutPickerOpen((v) => !v);
+                }}
+                className={`py-2 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1 active:scale-95 transition ${
+                  workoutPickerOpen
+                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                    : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-200'
+                }`}
+                title="Tap to choose today's workout mode"
+              >
+                <span className="truncate">{currentWorkoutOption.label}</span>
+                <ChevronDown
+                  className={`w-3 h-3 text-slate-400 transition-transform ${
+                    workoutPickerOpen ? 'rotate-180 text-amber-300' : ''
+                  }`}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  hapticTap(10);
+                  updatePrefs((p) => ({
+                    ...p,
+                    shiftStartHour: p.shiftStartHour === 19 ? 20 : 19,
+                  }));
+                }}
+                className="py-2 px-2.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs font-semibold text-slate-300 flex items-center justify-center gap-1 active:scale-95 transition"
+                title="Toggle 7:00 PM (leave 6:45p) vs 8:00 PM (20:00 roster)"
+              >
+                <span>
+                  {prefs.shiftStartHour === 19 ? '7p Start' : '8p Start'}
+                </span>
+              </button>
+            </div>
+
+            {/* 1-Tap Workout Selector Grid */}
+            {workoutPickerOpen && (
+              <div className="grid grid-cols-3 gap-1.5 p-2 rounded-2xl bg-slate-900/95 border border-slate-800">
+                {WORKOUT_OPTIONS.map((opt) => {
+                  const selected = opt.id === selectedPlan.workoutId;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => selectWorkoutForSelected(opt.id)}
+                      className={`py-1.5 px-2 rounded-xl text-xs font-semibold border transition active:scale-95 ${
+                        selected
+                          ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {/* ================================================================ */}
@@ -2141,9 +2589,9 @@ export default function App() {
 
               const pctWithinBlock = isActiveNow
                 ? Math.min(
-                    92,
+                    100,
                     Math.max(
-                      8,
+                      2,
                       ((nowMinutesFloat - block.startMin) /
                         Math.max(1, block.endMin - block.startMin)) *
                         100
@@ -2170,16 +2618,13 @@ export default function App() {
                             : 'bg-slate-900/80 border-slate-800/90 hover:border-slate-700'
                   }`}
                 >
+                  {/* Clean non-overlapping Left-Edge Progress Track for Active Block */}
                   {isActiveNow && (
-                    <div
-                      className="pointer-events-none absolute left-0 right-0 z-10 flex items-center"
-                      style={{ top: `${pctWithinBlock}%` }}
-                    >
-                      <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shadow shadow-rose-500 -ml-1 shrink-0" />
-                      <div className="h-px flex-1 bg-gradient-to-r from-rose-500 via-amber-400/70 to-transparent" />
-                      <span className="text-[9px] font-bold tabular-nums text-rose-200 bg-slate-950/95 border border-rose-500/40 px-1.5 py-0.5 rounded-full mr-2.5">
-                        NOW · {formatClockTime(now)}
-                      </span>
+                    <div className="pointer-events-none absolute left-0 top-0 bottom-0 w-1 bg-slate-800">
+                      <div
+                        className="w-full bg-gradient-to-b from-amber-400 to-rose-500 transition-all duration-700"
+                        style={{ height: `${pctWithinBlock.toFixed(1)}%` }}
+                      />
                     </div>
                   )}
 
@@ -2204,7 +2649,7 @@ export default function App() {
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span
                             className={`text-[11px] font-semibold tabular-nums ${
                               isActiveNow ? 'text-amber-300' : 'text-slate-400'
@@ -2212,6 +2657,11 @@ export default function App() {
                           >
                             {formatMinToRange(block.startMin, block.endMin)}
                           </span>
+                          {isActiveNow && (
+                            <span className="text-[9px] font-bold tabular-nums text-rose-200 bg-rose-500/20 border border-rose-500/40 px-1.5 py-0.5 rounded-full">
+                              LIVE · {Math.round(pctWithinBlock)}%
+                            </span>
+                          )}
                           {block.readingCredit > 0 && (
                             <span
                               className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md ${
@@ -2221,6 +2671,11 @@ export default function App() {
                               }`}
                             >
                               +{block.readingCredit}m read
+                            </span>
+                          )}
+                          {block.autoFillIV && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-sky-500/15 text-sky-300">
+                              +20oz IV
                             </span>
                           )}
                         </div>
@@ -2263,9 +2718,9 @@ export default function App() {
                       <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl px-1.5 py-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => stepEarlyArrival(-30)}
+                          onClick={() => stepEarlyArrival(-15)}
                           className="p-0.5 text-slate-400 hover:text-white"
-                          title="Earlier by 30m"
+                          title="Earlier by 15m"
                         >
                           <Minus className="w-3 h-3" />
                         </button>
@@ -2274,9 +2729,9 @@ export default function App() {
                         </span>
                         <button
                           type="button"
-                          onClick={() => stepEarlyArrival(30)}
+                          onClick={() => stepEarlyArrival(15)}
                           className="p-0.5 text-slate-400 hover:text-white"
-                          title="Later by 30m"
+                          title="Later by 15m"
                         >
                           <Plus className="w-3 h-3" />
                         </button>
@@ -2286,7 +2741,10 @@ export default function App() {
                     {isLift && (
                       <button
                         type="button"
-                        onClick={() => setShowLifts((v) => !v)}
+                        onClick={() => {
+                          hapticTap(8);
+                          setShowLifts((v) => !v);
+                        }}
                         className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-medium text-slate-300 hover:text-slate-100 flex items-center gap-1 shrink-0 active:scale-95 transition"
                       >
                         <span>{showLifts ? 'Hide' : 'Show lifts'}</span>
@@ -2299,60 +2757,160 @@ export default function App() {
                     )}
                   </div>
 
+                  {/* Collapsible Lift Checklist + Weight Memory + Rest Timer */}
                   {isLift && showLifts && block.workoutKey && (
-                    <div className="px-3.5 pb-3.5 pt-2 border-t border-slate-800/80 space-y-1 bg-slate-950/40">
-                      {WORKOUT_DETAILS[block.workoutKey].lifts.map(
-                        (item, idx) => {
-                          const done = Boolean(
-                            day.liftChecks[`${block.workoutKey}-${idx}`]
-                          );
-                          return (
+                    <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-800/80 space-y-2 bg-slate-950/40">
+                      {/* Built-in Heavy-Set Rest Timer Bar */}
+                      <div className="flex items-center justify-between gap-2 bg-slate-900/90 border border-slate-800 rounded-xl px-2.5 py-1.5">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+                          <Timer className="w-3.5 h-3.5 text-sky-400" />
+                          {restEndMs ? (
+                            <span className="tabular-nums text-amber-300">
+                              Rest {formatStopwatch(restRemainingSec)}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">
+                              Rest Timer
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {restEndMs ? (
                             <button
-                              key={idx}
                               type="button"
-                              onClick={() =>
-                                toggleLiftCheck(block.workoutKey!, idx)
-                              }
-                              className="w-full flex items-start gap-2.5 py-1.5 px-2 rounded-xl hover:bg-slate-900/70 text-left transition"
+                              onClick={cancelRestTimer}
+                              className="px-2 py-0.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-200 text-[11px] font-semibold active:scale-95"
                             >
-                              <div
-                                className={`w-4 h-4 mt-0.5 rounded-md border flex items-center justify-center shrink-0 transition ${
-                                  done
-                                    ? 'bg-emerald-500 border-emerald-500 text-slate-950'
-                                    : 'border-slate-700 bg-slate-950'
-                                }`}
-                              >
-                                {done && (
-                                  <Check className="w-3 h-3 stroke-[3]" />
-                                )}
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <span
-                                  className={`text-xs block ${
-                                    done
-                                      ? 'line-through text-slate-500'
-                                      : 'text-slate-200'
-                                  }`}
-                                >
-                                  {item.text}
-                                </span>
-                                {item.badge && (
-                                  <span className="inline-block mt-1 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">
-                                    {item.badge}
-                                  </span>
-                                )}
-                              </div>
+                              Stop
                             </button>
-                          );
-                        }
-                      )}
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => startRestTimer(90)}
+                                className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-semibold text-slate-300 hover:text-amber-300 active:scale-95"
+                              >
+                                1:30
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startRestTimer(120)}
+                                className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-[11px] font-semibold text-amber-300 active:scale-95"
+                              >
+                                2:00
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startRestTimer(150)}
+                                className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-semibold text-slate-300 hover:text-amber-300 active:scale-95"
+                              >
+                                2:30
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Lift Rows with Saved Weight Memory */}
+                      <div className="space-y-1">
+                        {WORKOUT_DETAILS[block.workoutKey].lifts.map(
+                          (item, idx) => {
+                            const liftKey = `${block.workoutKey}-${idx}`;
+                            const done = Boolean(day.liftChecks[liftKey]);
+                            const savedWeight = prefs.liftWeights[liftKey] || '';
+                            return (
+                              <div
+                                key={idx}
+                                className="flex items-start justify-between gap-2 py-1.5 px-2 rounded-xl hover:bg-slate-900/70 transition"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    toggleLiftCheck(block.workoutKey!, idx)
+                                  }
+                                  className="flex items-start gap-2.5 flex-1 text-left min-w-0"
+                                >
+                                  <div
+                                    className={`w-4 h-4 mt-0.5 rounded-md border flex items-center justify-center shrink-0 transition ${
+                                      done
+                                        ? 'bg-emerald-500 border-emerald-500 text-slate-950'
+                                        : 'border-slate-700 bg-slate-950'
+                                    }`}
+                                  >
+                                    {done && (
+                                      <Check className="w-3 h-3 stroke-[3]" />
+                                    )}
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <span
+                                      className={`text-xs block ${
+                                        done
+                                          ? 'line-through text-slate-500'
+                                          : 'text-slate-200'
+                                      }`}
+                                    >
+                                      {item.text}
+                                    </span>
+                                    {item.badge && (
+                                      <span className="inline-block mt-1 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                                        {item.badge}
+                                      </span>
+                                    )}
+                                  </div>
+                                </button>
+
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  value={savedWeight}
+                                  onChange={(e) =>
+                                    updateLiftWeight(
+                                      block.workoutKey!,
+                                      idx,
+                                      e.target.value
+                                    )
+                                  }
+                                  placeholder="lb"
+                                  aria-label={`Weight for ${item.text}`}
+                                  className="w-14 shrink-0 bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-lg px-1.5 py-1 text-[11px] text-right tabular-nums text-slate-200 placeholder:text-slate-600 focus:outline-none"
+                                />
+                              </div>
+                            );
+                          }
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
               );
             })}
           </section>
+
+          {/* ================================================================ */}
+          {/* 6. COMPACT DAILY NOTE (SAVED PER DAY & INCLUDED IN BACKUPS)      */}
+          {/* ================================================================ */}
+          <section className="rounded-2xl bg-slate-900/60 border border-slate-800/70 px-3.5 py-2.5 flex items-center gap-2">
+            <StickyNote className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            <input
+              type="text"
+              value={day.note}
+              onChange={(e) =>
+                updateDay((prev) => ({ ...prev, note: e.target.value }))
+              }
+              placeholder="Quick note for this day (shift swap, bicep feel, chapter)…"
+              className="flex-1 bg-transparent text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none"
+            />
+          </section>
         </main>
+
+        {/* Subtle Floating Toast Feedback */}
+        {toastMessage && (
+          <div className="fixed top-20 inset-x-0 flex justify-center pointer-events-none z-40 px-4">
+            <div className="px-3.5 py-2 rounded-full bg-slate-900/95 border border-emerald-500/40 text-emerald-200 text-xs font-semibold shadow-lg shadow-black/50">
+              {toastMessage}
+            </div>
+          </div>
+        )}
 
         {/* Floating Jump-to-Now Pill when scrolled away on Today */}
         {isViewingToday && !activeBlockVisible && !calendarOpen && (
