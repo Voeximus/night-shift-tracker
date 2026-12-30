@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#020617" />
+    </linearGradient>
+    <linearGradient id="moon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fcd34d" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+    <linearGradient id="book" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <rect x="28" y="28" width="456" height="456" rx="90" fill="none" stroke="#1e293b" stroke-width="6" />
+  <!-- Subtle star dots -->
+  <circle cx="355" cy="128" r="7" fill="#fde68a" opacity="0.85" />
+  <circle cx="390" cy="175" r="4.5" fill="#7dd3fc" opacity="0.7" />
+  <circle cx="135" cy="150" r="4" fill="#94a3b8" opacity="0.5" />
+  <!-- Crescent Moon -->
+  <path d="M276 108c-56 6-100 54-100 112 0 62 50 112 112 112 40 0 76-21 96-54-12 5-26 8-40 8-54 0-98-44-98-98 0-32 15-60 39-78-3-1-6-2-9-2z" fill="url(#moon)" />
+  <!-- Open Book Arc at bottom -->
+  <path d="M120 338c46-18 96-14 136 12 40-26 90-30 136-12v56c-46-18-96-14-136 12-40-26-90-30-136-12v-56z" fill="url(#book)" opacity="0.92" />
+  <path d="M256 350v56" stroke="#020617" stroke-width="8" stroke-linecap="round" />
+</svg>
